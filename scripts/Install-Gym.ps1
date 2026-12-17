@@ -89,6 +89,10 @@
     Solo verificación inicial / diagnóstico del puesto instalado.
 .PARAMETER Force
     Reinstala aunque la versión del paquete coincida con la activa.
+.PARAMETER MigrarCadenaConexionTls
+    En actualización, si la cadena GymDbConnection conservada (texto plano) apunta a una instancia de red sin
+    Encrypt=True/TrustServerCertificate=False (la nueva versión la rechazaría), la reescribe con TLS en lugar de
+    cancelar. Requiere certificado TLS válido en el servidor SQL (Docs/DEPLOYMENT.md §5).
 #>
 [CmdletBinding()]
 param(
@@ -108,7 +112,8 @@ param(
     [switch]$Rollback,
     [switch]$RecoverOnly,
     [switch]$DiagnoseOnly,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$MigrarCadenaConexionTls
 )
 
 $ErrorActionPreference = "Stop"
@@ -563,6 +568,46 @@ function Assert-AppConnectionMatchesTarget([string]$AppDir, $SqlInfo, [string]$O
         Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] (verificada vía master; base [$($script:DatabaseName)] pendiente de crear con -InitializeDatabase)." -ForegroundColor Green
     } else {
         Write-Host "  [OK] Cadena GymDbConnection alineada con la instancia [$($SqlInfo.ServerName)] y base [$($script:DatabaseName)] de la $Operation." -ForegroundColor Green
+    }
+}
+
+function Assert-MigratedTlsConnection([string]$NewAppDir, [string[]]$ConfigNames, $SqlInfo, [switch]$AllowMissingDatabase) {
+    # #47: con -MigrarCadenaConexionTls se prueba la cadena CANDIDATA efectiva (la que quedó escrita en app.nueva, con
+    # Encrypt=True;TrustServerCertificate=False y validación real del certificado) ANTES de crear el journal, migrar o
+    # activar la versión. Probar la cadena antigua (sin TLS) no demuestra que el certificado coincida con el servidor.
+    foreach ($cfgName in $ConfigNames) {
+        $cfgPath = Join-Path $NewAppDir $cfgName
+        $eff = Get-GymEffectiveConnectionString -ConfigPath $cfgPath
+        if (-not $eff.Exists -or [string]::IsNullOrWhiteSpace($eff.ConnectionString)) {
+            throw "La cadena GymDbConnection migrada a TLS no está en '$cfgName' de la nueva versión. Actualización cancelada sin cambios."
+        }
+        $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder($eff.ConnectionString)
+        if (-not $builder.Encrypt -or $builder.TrustServerCertificate) {
+            throw "La cadena GymDbConnection migrada en '$cfgName' no exige TLS con certificado verificado (Encrypt=True;TrustServerCertificate=False). Actualización cancelada sin cambios."
+        }
+        $redactada = Get-GymRedactedConnectionString -ConnectionString $eff.ConnectionString
+        Write-Host "  Verificando la conexión con la cadena migrada de '$cfgName' (TLS, certificado verificado): $redactada"
+        try {
+            if ($null -ne $SqlInfo) {
+                # Misma comprobación que la cadena conservada (instancia, base y FamilyGUID), ahora con la cadena candidata.
+                $sqlTarget = Get-GymSqlTargetFromConnectionString -ConnectionString $eff.ConnectionString -ConnectToMaster:$AllowMissingDatabase
+                if (-not $sqlTarget.ServerName.Equals([string]$SqlInfo.ServerName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "se conectó a la instancia '$($sqlTarget.ServerName)', distinta de la instancia destino '$($SqlInfo.ServerName)'"
+                }
+                if (-not $AllowMissingDatabase -and -not $sqlTarget.DatabaseName.Equals($script:DatabaseName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "se conectó a la base '$($sqlTarget.DatabaseName)' y no a '$($script:DatabaseName)'"
+                }
+                if (-not $AllowMissingDatabase -and -not [string]::IsNullOrWhiteSpace($sqlTarget.FamilyGuid) -and -not [string]::IsNullOrWhiteSpace($SqlInfo.FamilyGuid) -and ($sqlTarget.FamilyGuid -ne $SqlInfo.FamilyGuid)) {
+                    throw "la base (FamilyGUID $($sqlTarget.FamilyGuid)) difiere de la base destino ($($SqlInfo.FamilyGuid))"
+                }
+            } else {
+                # -SkipDatabase: no hay instancia destino que comparar, pero la versión que se activa debe poder conectar.
+                [void](Get-GymSqlTargetFromConnectionString -ConnectionString $eff.ConnectionString)
+            }
+        } catch {
+            throw "La cadena GymDbConnection migrada a TLS por -MigrarCadenaConexionTls en '$cfgName' no es utilizable: $($_.Exception.Message). Compruebe que el certificado TLS del servidor es de confianza y coincide con el nombre de Data Source='$($builder.DataSource)'. Actualización cancelada sin cambios (aplicación, base y configuración intactas)."
+        }
+        Write-Host "  [OK] Cadena migrada de '$cfgName' verificada con TLS y certificado validado." -ForegroundColor Green
     }
 }
 
@@ -1447,16 +1492,48 @@ function Invoke-GymInstallMain {
             # Configuración: conservar connectionStrings (cifrada verbatim o texto plano) en actualización;
             # en instalación nueva, escribir autenticación integrada contra ServerInstance (coherente por construcción).
             $preservedSec = $null
+            $cfgsMigradosTls = @()
             if ($isUpdate) {
                 $preservedSec = Preserve-ConnectionStringsFromActiveApp -SourceAppDir $appDir -TargetAppDir $newAppDir
             }
+            # Política TLS de la app (#39): misma regla que Gym_System.Core.ValidadorConexionSql del paquete.
+            $coreDllNueva = Join-Path $newAppDir "Gym_System.Core.dll"
+            if (-not (Test-Path -LiteralPath $coreDllNueva)) { throw "El paquete no contiene Gym_System.Core.dll; instalación cancelada sin cambios." }
             if ($null -eq $preservedSec -or (-not $preservedSec.IsEncrypted -and $preservedSec.ConnectionStrings.Count -eq 0)) {
-                $defaultConns = @{ GymDbConnection = @{ connectionString = "Data Source=$ServerInstance;Initial Catalog=$($script:DatabaseName);Integrated Security=True"; providerName = "System.Data.SqlClient" } }
-                Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance."
+                $defaultCs = "Data Source=$ServerInstance;Initial Catalog=$($script:DatabaseName);Integrated Security=True"
+                if ($null -ne (Test-GymConnectionStringTls -ConnectionString $defaultCs -CoreAssemblyPath $coreDllNueva)) {
+                    $defaultCs = Add-GymConnectionStringTls -ConnectionString $defaultCs
+                    Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance (instancia de red: Encrypt=True;TrustServerCertificate=False)."
+                } else {
+                    Write-Host "  Cadena GymDbConnection: autenticación integrada contra $ServerInstance."
+                }
+                $defaultConns = @{ GymDbConnection = @{ connectionString = $defaultCs; providerName = "System.Data.SqlClient" } }
                 foreach ($cfg in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
                     $p = Join-Path $newAppDir $cfg
                     if (Test-Path -LiteralPath $p) { Set-GymConnectionStrings -ConfigPath $p -ConnectionStrings $defaultConns }
                 }
+            } else {
+                foreach ($cfg in @("Sistema_Gimnasio.exe.config", "BiometricApp.exe.config")) {
+                    $p = Join-Path $newAppDir $cfg
+                    if (-not (Test-Path -LiteralPath $p)) { continue }
+                    $effTls = Get-GymEffectiveConnectionString -ConfigPath $p
+                    if (-not $effTls.Exists -or [string]::IsNullOrWhiteSpace($effTls.ConnectionString)) { continue }
+                    $rechazoTls = Test-GymConnectionStringTls -ConnectionString $effTls.ConnectionString -CoreAssemblyPath $coreDllNueva
+                    if ($null -eq $rechazoTls) { continue }
+                    if ($effTls.IsEncrypted) {
+                        throw "La cadena GymDbConnection conservada (cifrada) en '$cfg' sería rechazada por la nueva versión: $rechazoTls Descífrela, añada Encrypt=True;TrustServerCertificate=False y vuelva a cifrarla. Actualización cancelada sin cambios."
+                    }
+                    if (-not $MigrarCadenaConexionTls) {
+                        throw "La cadena GymDbConnection conservada en '$cfg' sería rechazada por la nueva versión: $rechazoTls Corríjala (certificado TLS válido en el servidor) o vuelva a ejecutar con -MigrarCadenaConexionTls. Actualización cancelada sin cambios."
+                    }
+                    $csTls = Add-GymConnectionStringTls -ConnectionString $effTls.ConnectionString
+                    Set-GymConnectionStrings -ConfigPath $p -ConnectionStrings @{ GymDbConnection = @{ connectionString = $csTls; providerName = "System.Data.SqlClient" } }
+                    $cfgsMigradosTls += $cfg
+                    Write-Host "  Cadena GymDbConnection de '$cfg' migrada a Encrypt=True;TrustServerCertificate=False en la nueva versión (-MigrarCadenaConexionTls); se verificará antes de activarla."
+                }
+            }
+            if ($cfgsMigradosTls.Count -gt 0 -and $SkipDatabase) {
+                Assert-MigratedTlsConnection -NewAppDir $newAppDir -ConfigNames $cfgsMigradosTls -SqlInfo $null
             }
 
             # Validación temprana de SQL / modo red / coherencia app-instancia ANTES de modificar nada en SQL
@@ -1470,6 +1547,10 @@ function Invoke-GymInstallMain {
                     # Siempre (también con -InitializeDatabase y base inexistente en el destino): la app conservada y la
                     # instancia que se va a migrar/inicializar deben ser la misma.
                     # Si la base aún no existe (-InitializeDatabase), la instancia se compara conectando a 'master'.
+                    # #47: la cadena candidata migrada a TLS (la que usará la versión nueva) se prueba primero; después, la conservada.
+                    if ($cfgsMigradosTls.Count -gt 0) {
+                        Assert-MigratedTlsConnection -NewAppDir $newAppDir -ConfigNames $cfgsMigradosTls -SqlInfo $sqlInfo -AllowMissingDatabase:(-not $sqlInfo.DatabaseExists)
+                    }
                     Assert-AppConnectionMatchesTarget -AppDir $appDir -SqlInfo $sqlInfo -Operation "actualización" -AllowMissingDatabase:(-not $sqlInfo.DatabaseExists)
                 }
                 if (-not $sqlInfo.DatabaseExists -and -not $InitializeDatabase) {
