@@ -14,6 +14,7 @@ namespace Sistema_Gimnasio
         private readonly MonitorInactividad _monitorInactividad;
         private SistemaAcceso _ventanaAcceso;
         private bool _bloqueoEnCurso;
+        private bool _cerrandoVentana;
         private Button _botonActivo;
 
         public MainWindow()
@@ -51,6 +52,7 @@ namespace Sistema_Gimnasio
             membresiasButton.Visibility = puedeGestionarPlanes ? Visibility.Visible : Visibility.Collapsed;
             usuariosButton.Visibility = puedeGestionarUsuarios ? Visibility.Visible : Visibility.Collapsed;
             auditoriaButton.Visibility = puedeVerAuditoria ? Visibility.Visible : Visibility.Collapsed;
+            bloquearAccesoButton.Visibility = Autorizacion.TienePermisoActual(PermisoOperacion.OperarAcceso) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void MostrarVista(Button boton, UserControl vista)
@@ -211,6 +213,7 @@ namespace Sistema_Gimnasio
 
         protected override void OnClosed(EventArgs e)
         {
+            _cerrandoVentana = true;
             _monitorInactividad.InactividadDetectada -= MonitorInactividad_InactividadDetectada;
             _monitorInactividad.Dispose();
             CerrarVentanaAccesoSiAbierta();
@@ -291,6 +294,90 @@ namespace Sistema_Gimnasio
             });
         }
 
+        /// <summary>Abre Miembros (con permiso) y aplica búsqueda, filtro "vencen pronto" o prepara el cobro.</summary>
+        internal void AbrirMiembros(string busqueda, bool vencenPronto, bool prepararCobro, bool nuevoMiembro = false)
+        {
+            EjecutarConPermiso(PermisoOperacion.VerSocios, "Ver socios", () =>
+            {
+                MiembrosView vista = new MiembrosView();
+                MostrarVista(miembrosButton, vista);
+                if (!string.IsNullOrWhiteSpace(busqueda)) vista.AplicarBusqueda(busqueda);
+                if (vencenPronto) vista.MostrarVencenPronto();
+                if (prepararCobro) vista.PrepararCobro();
+                if (nuevoMiembro) vista.IniciarAlta();
+            });
+        }
+
+        // Atajos del menú lateral: registrar pago, nuevo miembro (alta WinForms de siempre) y pase de día.
+        private void atajoPago_Click(object sender, RoutedEventArgs e)
+        {
+            AbrirMiembros(null, false, true);
+        }
+
+        private void atajoMiembro_Click(object sender, RoutedEventArgs e)
+        {
+            AbrirMiembros(null, false, false, true);
+        }
+
+        private void atajoVisita_Click(object sender, RoutedEventArgs e)
+        {
+            visitasButton_Click(sender, e);
+        }
+
+        // Ctrl+K enfoca la búsqueda global (expande el menú si estaba compacto); Ctrl+P, Ctrl+N y Ctrl+D lanzan los atajos.
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (Keyboard.Modifiers != ModifierKeys.Control || MainContent == null)
+            {
+                return;
+            }
+
+            switch (e.Key)
+            {
+                case Key.K:
+                    hamburguerMenu.IsChecked = true;
+                    txtBusquedaGlobal.Focus();
+                    txtBusquedaGlobal.SelectAll();
+                    break;
+                case Key.P:
+                    atajoPago_Click(this, new RoutedEventArgs());
+                    break;
+                case Key.N:
+                    atajoMiembro_Click(this, new RoutedEventArgs());
+                    break;
+                case Key.D:
+                    atajoVisita_Click(this, new RoutedEventArgs());
+                    break;
+                default:
+                    return;
+            }
+
+            e.Handled = true;
+        }
+
+        private void txtBusquedaGlobal_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                txtBusquedaGlobal.Clear();
+                e.Handled = true;
+                return;
+            }
+
+            if (e.Key != Key.Enter)
+            {
+                return;
+            }
+
+            string texto = txtBusquedaGlobal.Text.Trim();
+            if (texto.Length > 0)
+            {
+                AbrirMiembros(texto, false, false);
+            }
+
+            e.Handled = true;
+        }
+
         private void pagosButton_Click(object sender, RoutedEventArgs e)
         {
             AbrirPagos();
@@ -339,6 +426,55 @@ namespace Sistema_Gimnasio
             {
                 MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
             }
+        }
+
+        /// <summary>
+        /// "Bloquear · modo acceso": abre la pantalla de recepción a pantalla completa y oculta el panel. La sesión de operador
+        /// sigue activa (el acceso la necesita para registrar entradas). Para volver al panel se usa el mismo bloqueo de siempre:
+        /// se cierra la sesión y LoginWindow en modo desbloqueo pide las credenciales (ver SalirModoAcceso).
+        /// </summary>
+        private void bloquearAccesoButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                CerrarVentanaAccesoSiAbierta();
+                SistemaAcceso ventana = new SistemaAcceso(true);
+                _ventanaAcceso = ventana;
+                ventana.Closed += (s, args) =>
+                {
+                    if (ReferenceEquals(_ventanaAcceso, ventana))
+                    {
+                        _ventanaAcceso = null;
+                    }
+
+                    // Cerrar la pantalla de otra forma (Alt+F4, por ejemplo) con el panel oculto no devuelve al panel:
+                    // equivale a pedir salir del modo acceso y exige iniciar sesión.
+                    if (!_bloqueoEnCurso && !_cerrandoVentana && !IsVisible && SesionOperador.EstaAutenticado)
+                    {
+                        SalirModoAcceso();
+                    }
+                };
+                ventana.Show();
+                Hide();
+            }
+            catch (AutorizacionException ex)
+            {
+                MessageBox.Show(ex.Message, "Acceso denegado", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            catch (Exception ex)
+            {
+                _ventanaAcceso = null;
+                Show();
+                MostrarDatosNoDisponibles("Abrir sistema de acceso", ex);
+            }
+        }
+
+        /// <summary>Salida del modo acceso: mismo flujo que "Bloquear" (cierra sesión y pide credenciales para volver).</summary>
+        internal void SalirModoAcceso()
+        {
+            BloquearPorInactividadOCambio(
+                porInactividad: false,
+                mensajeBloqueo: "Modo acceso finalizado. Inicia sesión para volver al panel.");
         }
 
         private static void MostrarDatosNoDisponibles(string contexto, Exception ex)
