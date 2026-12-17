@@ -21,16 +21,31 @@ namespace Sistema_Gimnasio
         private bool _cobroEnCurso;
 
         public PagoButWindow(long idMiembro)
+            : this(idMiembro, false)
+        {
+        }
+
+        /// <summary>
+        /// <paramref name="modoTactil"/>: misma ventana y misma secuencia de cobro, con presentación táctil a pantalla completa
+        /// (ver PagoButWindow.Tactil.cs).
+        /// </summary>
+        public PagoButWindow(long idMiembro, bool modoTactil)
         {
             Autorizacion.Exigir(PermisoOperacion.CobrarPlan, "Abrir cobro de plan");
             InitializeComponent();
             _idMiembro = idMiembro;
+            _modoTactil = modoTactil;
 
             CargarDatosSocio();
             CargarComboMembresias();
             CargarComboMediosPago();
             datePickerPago.SelectedDate = DateTime.Today;
             RestaurarOperacionPendiente();
+            if (_modoTactil)
+            {
+                ConfigurarModoTactil();
+            }
+
             ActualizarInterfazEstado();
         }
 
@@ -909,6 +924,8 @@ namespace Sistema_Gimnasio
                     txtEstadoDetalle.Text = _coordinador.MensajeEstado ?? "Comprobante interno emitido.";
                     break;
             }
+
+            ActualizarVistaTactil();
         }
 
         private void btnVerComprobante_Click(object sender, RoutedEventArgs e)
